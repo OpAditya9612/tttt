@@ -30,7 +30,7 @@ jobs:
         yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
         "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
 
-    - name: Build Debug APK
+    - name: Build Optimized Release APK
       run: |
         unset ANDROID_SDK_ROOT
         export ANDROID_HOME="/usr/local/lib/android/sdk"
@@ -54,10 +54,16 @@ jobs:
         include(':app')
         EOF
 
-        /tmp/gradle-8.7/bin/gradle assembleDebug --no-daemon
+        cat << 'EOF' > gradle.properties
+        android.enableR8.fullMode=true
+        android.nonTransitiveRClass=true
+        EOF
+
+        /tmp/gradle-8.7/bin/gradle assembleRelease --no-daemon
+        ls -lh app/build/outputs/apk/release/app-release.apk
 
     - name: Upload APK Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: piratebot-tv-apk
-        path: app/build/outputs/apk/debug/app-debug.apk
+        name: piratebot-tv-release-apk
+        path: app/build/outputs/apk/release/app-release.apk
