@@ -37,14 +37,12 @@ class MainActivity : Activity() {
 
     private val targetUrl = "https://theogpiratebot.online/"
 
-    // Virtual Mouse State + Acceleration
     private var isMouseMode = false
     private var cursorX = 640f
     private var cursorY = 360f
     private val baseStep = 22f
     private var backLongPressHandled = false
 
-    // Expanded Ad, Tracker, and Video Embed Pop-up Blocklist
     private val blockedDomains = listOf(
         "doubleclick.net", "googlesyndication.com", "google-analytics.com",
         "googletagmanager.com", "popads.net", "popcash.net", "propellerads.com",
@@ -52,7 +50,7 @@ class MainActivity : Activity() {
         "hilltopads.net", "mc.yandex.ru", "facebook.net", "scorecardresearch.com",
         "outbrain.com", "taboola.com", "adnxs.com", "rubiconproject.com",
         "pubmatic.com", "openx.net", "criteo.com", "histats.com", "acscdn.com",
-        "usrpubtrk.com", "TrafficJunky", "tsyndicate.com", "bidgear.com",
+        "usrpubtrk.com", "trafficjunky", "tsyndicate.com", "bidgear.com",
         "galaksion.com", "evadav.com", "pushground.com", "richpush.co"
     )
 
@@ -102,15 +100,10 @@ class MainActivity : Activity() {
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
         settings.mediaPlaybackRequiresUserGesture = false
-
-        // Critical for Live TV (.m3u8) and third-party movie servers
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-
-        // Clean Linux Desktop User-Agent for 1080p TV layout without mobile redirect traps
         settings.userAgentString =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
-        // 1 GB RAM survival settings
         settings.cacheMode = WebSettings.LOAD_DEFAULT
         settings.setSupportMultipleWindows(false)
         settings.javaScriptCanOpenWindowsAutomatically = false
@@ -147,19 +140,15 @@ class MainActivity : Activity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val url = request?.url?.toString()?.lowercase() ?: return false
+                val req = request ?: return false
+                val url = req.url?.toString()?.lowercase() ?: return false
 
-                // Block any ad domain navigation in both main page and video iframes
                 if (blockedDomains.any { url.contains(it) }) {
                     return true
                 }
-
-                // Allow main site navigation and legitimate embedded video players
-                if (url.contains("theogpiratebot.online") || !request.isForMainFrame) {
+                if (url.contains("theogpiratebot.online") || !req.isForMainFrame) {
                     return false
                 }
-
-                // Block main window hijacks to external spam pages
                 return true
             }
 
@@ -189,16 +178,20 @@ class MainActivity : Activity() {
             }
 
             override fun onHideCustomView() {
-                if (fullscreenVideoView == null) return
-                rootLayout.removeView(fullscreenVideoView)
-                fullscreenVideoView = null
-                fullscreenCallback?.onCustomViewHidden()
-                webView.visibility = View.VISIBLE
+                exitFullscreen()
             }
         }
     }
 
-    // Strips GPU-heavy CSS blurs, blocks popups, removes click-hijack overlays, and highlights D-pad focus
+    private fun exitFullscreen() {
+        val videoView = fullscreenVideoView ?: return
+        rootLayout.removeView(videoView)
+        fullscreenVideoView = null
+        fullscreenCallback?.onCustomViewHidden()
+        fullscreenCallback = null
+        webView.visibility = View.VISIBLE
+    }
+
     private fun injectDebloatAndTvHelpers() {
         val js = """
             (function() {
@@ -222,27 +215,26 @@ class MainActivity : Activity() {
                     document.head.appendChild(style);
                 }
 
-                // Kill window.open popups
                 window.open = function() { return null; };
 
-                // Auto-dismiss social promo modals and strip invisible click-jacking overlays
-                setInterval(function() {
-                    var buttons = document.querySelectorAll('button, a, span');
-                    for (var i = 0; i < buttons.length; i++) {
-                        var txt = (buttons[i].innerText || '').trim().toLowerCase();
-                        if (txt === "don't show this again" || txt === "close window") {
-                            buttons[i].click();
+                if (!window._tvDebloatInterval) {
+                    window._tvDebloatInterval = setInterval(function() {
+                        var buttons = document.querySelectorAll('button, a, span');
+                        for (var i = 0; i < buttons.length; i++) {
+                            var txt = (buttons[i].innerText || '').trim().toLowerCase();
+                            if (txt === "don't show this again" || txt === "close window") {
+                                buttons[i].click();
+                            }
                         }
-                    }
-                    // Remove transparent high-z-index click-hijack overlays over video embeds
-                    var divs = document.querySelectorAll('div');
-                    for (var j = 0; j < divs.length; j++) {
-                        var st = window.getComputedStyle(divs[j]);
-                        if (parseInt(st.zIndex) > 99999 && st.opacity === '0' && st.position === 'fixed') {
-                            divs[j].remove();
+                        var divs = document.querySelectorAll('div');
+                        for (var j = 0; j < divs.length; j++) {
+                            var st = window.getComputedStyle(divs[j]);
+                            if (parseInt(st.zIndex) > 99999 && st.opacity === '0' && st.position === 'fixed') {
+                                divs[j].remove();
+                            }
                         }
-                    }
-                }, 2000);
+                    }, 2000);
+                }
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
@@ -251,7 +243,6 @@ class MainActivity : Activity() {
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         val keyCode = event.keyCode
 
-        // 1. Reliable Long-Press BACK or MENU key to toggle Virtual Mouse
         if (keyCode == KeyEvent.KEYCODE_MENU && event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
             toggleMouseMode()
             return true
@@ -269,9 +260,8 @@ class MainActivity : Activity() {
                     backLongPressHandled = false
                     return true
                 }
-                // Normal short press Back behavior
                 if (fullscreenVideoView != null) {
-                    webView.webChromeClient?.onHideCustomView()
+                    exitFullscreen()
                     return true
                 }
                 if (webView.canGoBack()) {
@@ -283,8 +273,10 @@ class MainActivity : Activity() {
             }
         }
 
-        // 2. Media Play/Pause remote key support
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE || keyCode == KeyEvent.KEYCODE_MEDIA_PLAY || keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+        ) {
             if (event.action == KeyEvent.ACTION_UP) {
                 webView.evaluateJavascript(
                     "(function(){ var v = document.querySelector('video'); if(v){ v.paused ? v.play() : v.pause(); } })();",
@@ -294,7 +286,6 @@ class MainActivity : Activity() {
             return true
         }
 
-        // 3. Virtual Mouse Navigation with Hold-Acceleration
         if (isMouseMode) {
             val accel = (1f + (event.repeatCount.coerceAtMost(8) * 0.45f))
             val step = baseStep * accel
@@ -353,28 +344,31 @@ class MainActivity : Activity() {
         cursorY = h / 2f
         cursorView.visibility = if (isMouseMode) View.VISIBLE else View.GONE
         cursorView.invalidate()
-        val msg = if (isMouseMode) "Virtual Mouse: ON (D-Pad moves pointer)" else "Virtual Mouse: OFF (Standard TV D-Pad)"
+        val msg = if (isMouseMode) "Virtual Mouse: ON" else "Virtual Mouse: OFF (D-Pad)"
         Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
     }
 
     private fun simulateTouchClick(x: Float, y: Float) {
-        webView.requestFocus()
+        val targetView = fullscreenVideoView ?: webView
+        targetView.requestFocus()
         val downTime = SystemClock.uptimeMillis()
         val eventTime = downTime + 40
         val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
         val upEvent = MotionEvent.obtain(downTime, eventTime, MotionEvent.ACTION_UP, x, y, 0)
-        webView.dispatchTouchEvent(downEvent)
-        webView.dispatchTouchEvent(upEvent)
+        targetView.dispatchTouchEvent(downEvent)
+        targetView.dispatchTouchEvent(upEvent)
         downEvent.recycle()
         upEvent.recycle()
 
-        // Ensure TV soft keyboard opens if the clicked element is a search/text input
-        webView.evaluateJavascript(
-            "(function(){ var el = document.elementFromPoint(${x / resources.displayMetrics.density}, ${y / resources.displayMetrics.density}); return (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')); })();"
-        ) { result ->
-            if (result == "true") {
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+        if (fullscreenVideoView == null) {
+            val density = resources.displayMetrics.density
+            webView.evaluateJavascript(
+                "(function(){ var el = document.elementFromPoint(${x / density}, ${y / density}); return (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')); })();"
+            ) { result ->
+                if (result == "true") {
+                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                    imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+                }
             }
         }
     }
