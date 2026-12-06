@@ -52,6 +52,7 @@ import kotlin.math.roundToInt
 class MainActivity : Activity() {
 
     private lateinit var rootLayout: FrameLayout
+    private lateinit var focusSink: View
     private lateinit var webContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var dimmerView: View
@@ -76,6 +77,7 @@ class MainActivity : Activity() {
     private var lastSavedHistoryUrl = ""
     private var lastSavedHistoryTitle = ""
     private var isLowRam = true
+    private var isTypingMode = false
 
     // Cached lists and O(1) network lookup caches
     private val historyList = ArrayList<Pair<String, String>>(32)
@@ -192,7 +194,6 @@ class MainActivity : Activity() {
 
             var keepRunning = false
 
-            // 1. Hardware-translated pointer movement (zero redraws)
             if (moveUp || moveDown || moveLeft || moveRight) {
                 keepRunning = true
                 val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
@@ -226,7 +227,6 @@ class MainActivity : Activity() {
 
                 positionCursor()
 
-                // 180ms edge hold guard so clicking bottom/top items never scrolls the page away
                 if (atEdgeDir != 0) {
                     edgeHoldMs += dtMs
                     if (edgeHoldMs >= 180f) {
@@ -240,7 +240,6 @@ class MainActivity : Activity() {
                 } else {
                     edgeHoldMs = 0f
                     scrollAccY = 0f
-                    // Live hover only in fullscreen video so poster grids stay 60fps
                     if (fullscreenVideoView != null) {
                         val now = SystemClock.uptimeMillis()
                         if (now - lastHoverTime >= 50L) {
@@ -255,7 +254,6 @@ class MainActivity : Activity() {
                 scrollAccY = 0f
             }
 
-            // 2. Smooth momentum scroll for Channel/Page keys
             if (abs(smoothScrollRemaining) > 1.5f) {
                 keepRunning = true
                 val slice = smoothScrollRemaining * (0.28f * dtScale).coerceAtMost(0.6f)
@@ -289,13 +287,20 @@ class MainActivity : Activity() {
         loadSavedSettings()
         detectDeviceTier()
 
-        // Warm Android's DNS cache in parallel while Chromium WebView boots
         val initialTarget = prefs.getString("last_url", null)
             ?.takeIf { isValidWebUrl(it) && !isHomeUrl(it) }
             ?: homeUrl
         preResolveDnsAsync(initialTarget)
 
         rootLayout = FrameLayout(this)
+
+        // Inert focus trap so Android TV never highlights WebView links (like the top logo)
+        focusSink = View(this).apply {
+            isFocusable = true
+            isFocusableInTouchMode = true
+            isClickable = false
+        }
+
         webContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
@@ -328,6 +333,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.MATCH_PARENT
         )
+        rootLayout.addView(focusSink, FrameLayout.LayoutParams(1, 1))
         rootLayout.addView(webContainer, match)
         rootLayout.addView(dimmerView, match)
         rootLayout.addView(
@@ -349,6 +355,7 @@ class MainActivity : Activity() {
             cursorY = rootLayout.height / 2f
             positionCursor()
             showCursor()
+            focusSink.requestFocus()
         }
 
         if (initialTarget != homeUrl) {
@@ -359,6 +366,27 @@ class MainActivity : Activity() {
             ).show()
         }
         loadTargetUrl(initialTarget)
+    }
+
+    private fun lockWebViewFocus() {
+        isTypingMode = false
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(webView.windowToken, 0)
+        webView.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+        webView.isFocusable = false
+        webView.isFocusableInTouchMode = false
+        focusSink.requestFocus()
+        runJs("(function(){var a=document.activeElement;if(a&&a.blur)a.blur();})();")
+    }
+
+    private fun enableWebViewTypingFocus() {
+        isTypingMode = true
+        webView.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        webView.isFocusable = true
+        webView.isFocusableInTouchMode = true
+        webView.requestFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
     }
 
     private fun preResolveDnsAsync(url: String) {
@@ -523,12 +551,15 @@ class MainActivity : Activity() {
     private fun initWebView() {
         fullscreenVideoView = null
         fullscreenCallback = null
+        isTypingMode = false
         webContainer.removeAllViews()
 
         webView = WebView(this).apply {
             setBackgroundColor(Color.BLACK)
-            isFocusable = true
-            isFocusableInTouchMode = true
+            // Keep WebView out of Android TV D-pad focus unless typing in a search box
+            isFocusable = false
+            isFocusableInTouchMode = false
+            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
             isVerticalScrollBarEnabled = false
             isHorizontalScrollBarEnabled = false
             overScrollMode = View.OVER_SCROLL_NEVER
@@ -541,6 +572,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         )
+        focusSink.requestFocus()
 
         val settings = webView.settings
         settings.javaScriptEnabled = true
@@ -560,9 +592,7 @@ class MainActivity : Activity() {
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.offscreenPreRaster = false
-        // Stop WebView from snapping focus/scroll back to the top banner
         settings.setNeedInitialFocus(false)
-        // Skip Google Safe Browsing network/IPC checks on Android 8+
         settings.safeBrowsingEnabled = false
 
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
@@ -633,6 +663,7 @@ class MainActivity : Activity() {
                     lastKnownUrl = url!!
                     savePageVisit(url, view?.title)
                 }
+                if (isTypingMode) lockWebViewFocus()
                 flushCookiesAsync()
                 injectPageHelpers()
             }
@@ -692,6 +723,7 @@ class MainActivity : Activity() {
                     callback?.onCustomViewHidden()
                     return
                 }
+                if (isTypingMode) lockWebViewFocus()
                 clearHover()
                 fullscreenVideoView = view
                 fullscreenCallback = callback
@@ -703,6 +735,7 @@ class MainActivity : Activity() {
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
+                focusSink.requestFocus()
                 applyImmersiveMode()
             }
 
@@ -873,6 +906,7 @@ class MainActivity : Activity() {
         fullscreenCallback?.onCustomViewHidden()
         fullscreenCallback = null
         webView.visibility = View.VISIBLE
+        focusSink.requestFocus()
         applyImmersiveMode()
     }
 
@@ -915,6 +949,27 @@ class MainActivity : Activity() {
                         navigator.serviceWorker.register = function() { return Promise.reject(); };
                     }
                 } catch (e) {}
+
+                if (!window._tvFocusGuard) {
+                    window._tvFocusGuard = true;
+                    var isEditable = function(t) {
+                        return t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable);
+                    };
+                    if (document.activeElement && !isEditable(document.activeElement) && document.activeElement.blur) {
+                        document.activeElement.blur();
+                    }
+                    document.addEventListener('focusin', function(e) {
+                        if (e.target && !isEditable(e.target) && e.target.blur) {
+                            e.target.blur();
+                        }
+                    }, true);
+                    document.addEventListener('keydown', function(e) {
+                        if ((e.key === 'Enter' || e.key === ' ') && !isEditable(e.target)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                        }
+                    }, true);
+                }
 
                 var cleanNode = function(root) {
                     if (!root || root.nodeType !== 1) return;
@@ -1038,800 +1093,4 @@ class MainActivity : Activity() {
             (function() {
                 var inputs = document.querySelectorAll('input[type="search"],input[type="text"],input:not([type])');
                 for (var i = 0; i < inputs.length; i++) {
-                    var r = inputs[i].getBoundingClientRect();
-                    if (r.width > 30 && r.height > 15) {
-                        inputs[i].focus();
-                        inputs[i].click();
-                        return true;
-                    }
-                }
-                return false;
-            })();
-        """.trimIndent()
-        webView.evaluateJavascript(js) { found ->
-            if (found == "true") {
-                webView.requestFocus()
-                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
-            } else {
-                Toast.makeText(this, "Move pointer to the search icon to open search", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    private fun formatRamStatus(): String {
-        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return ""
-        val info = ActivityManager.MemoryInfo()
-        am.getMemoryInfo(info)
-        val availMb = info.availMem / (1024L * 1024L)
-        val totalMb = info.totalMem / (1024L * 1024L)
-        return "RAM free: ${availMb}/${totalMb} MB"
-    }
-
-    // --- TV Control Hub & Submenus ---
-
-    private fun showTvMenu() {
-        stopMotionLoop(sendFinalHover = false)
-        clearHover()
-        val sleepLabel = if (sleepEndTimeMs > SystemClock.uptimeMillis()) {
-            val minsLeft = ((sleepEndTimeMs - SystemClock.uptimeMillis()) / 60000L) + 1L
-            "Sleep Timer (${minsLeft}m left)"
-        } else {
-            "Sleep Timer (Off)"
-        }
-        val items = arrayOf(
-            "Watch History",
-            "Favorites / Bookmarks",
-            "Video Controls (Zoom / Speed / Skip)",
-            "Display & Pointer (Dimmer / Speed)",
-            sleepLabel,
-            "Sites & Browser (Custom URL / AdBlock / UA)",
-            "Free RAM & Reload (${formatRamStatus()})",
-            "Go to Home"
-        )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("TV Control Hub")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> showHistoryDialog()
-                    1 -> showFavoritesDialog()
-                    2 -> showVideoControlsDialog()
-                    3 -> showDisplayDialog()
-                    4 -> showSleepTimerDialog()
-                    5 -> showSitesAndBrowserDialog()
-                    6 -> {
-                        webView.clearCache(false)
-                        flushCookiesAsync()
-                        Toast.makeText(this, "Memory trimmed (${formatRamStatus()})", Toast.LENGTH_SHORT).show()
-                        webView.reload()
-                    }
-                    7 -> {
-                        exitFullscreen()
-                        prefs.edit().putString("last_url", homeUrl).apply()
-                        loadTargetUrl(homeUrl)
-                    }
-                }
-            }
-            .show()
-    }
-
-    private fun showHistoryDialog() {
-        if (historyList.isEmpty()) {
-            Toast.makeText(this, "No watch history yet", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val titles = Array(historyList.size) { i -> historyList[i].first.ifEmpty { "Saved Page" } }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Watch History")
-            .setItems(titles) { _, index ->
-                val url = historyList.getOrNull(index)?.second.orEmpty()
-                if (url.isNotEmpty()) {
-                    exitFullscreen()
-                    loadTargetUrl(url)
-                }
-            }
-            .setNeutralButton("Clear All") { _, _ ->
-                historyList.clear()
-                lastSavedHistoryUrl = ""
-                lastSavedHistoryTitle = ""
-                prefs.edit().remove("watch_history").remove("last_url").apply()
-                Toast.makeText(this, "Watch history cleared", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showFavoritesDialog() {
-        val labels = Array(favoritesList.size + 1) { i ->
-            if (i == 0) "+ Save Current Page to Favorites"
-            else favoritesList[i - 1].first.ifEmpty { "Favorite" }
-        }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Favorites")
-            .setItems(labels) { _, index ->
-                if (index == 0) {
-                    addCurrentToFavorites()
-                } else {
-                    val u = favoritesList.getOrNull(index - 1)?.second.orEmpty()
-                    if (u.isNotEmpty()) {
-                        exitFullscreen()
-                        loadTargetUrl(u)
-                    }
-                }
-            }
-            .setNeutralButton("Clear All") { _, _ ->
-                favoritesList.clear()
-                prefs.edit().remove("favorites").apply()
-                Toast.makeText(this, "Favorites cleared", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showVideoControlsDialog() {
-        val fitName = when (videoFitMode) {
-            1 -> "Fill Screen (Crop Bars)"
-            2 -> "Stretch"
-            else -> "Normal (Original)"
-        }
-        val items = arrayOf(
-            "Video Zoom: $fitName",
-            "Playback Speed: ${playbackSpeed}x",
-            "Skip Forward +30s",
-            "Rewind -30s",
-            "Play / Pause Video"
-        )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Video Controls")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        videoFitMode = (videoFitMode + 1) % 3
-                        prefs.edit().putInt("video_fit", videoFitMode).apply()
-                        applyVideoPrefsNow()
-                        Toast.makeText(this, "Zoom updated", Toast.LENGTH_SHORT).show()
-                    }
-                    1 -> showSpeedPickerDialog()
-                    2 -> seekVideo(30)
-                    3 -> seekVideo(-30)
-                    4 -> togglePlayPause()
-                }
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showSpeedPickerDialog() {
-        val labels = arrayOf("0.75x", "1.0x (Normal)", "1.25x", "1.5x", "2.0x")
-        val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Playback Speed")
-            .setItems(labels) { _, i ->
-                playbackSpeed = speeds[i]
-                applyVideoPrefsNow()
-                Toast.makeText(this, "Speed set to ${playbackSpeed}x", Toast.LENGTH_SHORT).show()
-            }
-            .show()
-    }
-
-    private fun showDisplayDialog() {
-        val dimText = when (dimmerLevel) {
-            1 -> "20%"
-            2 -> "40%"
-            3 -> "60%"
-            else -> "Off"
-        }
-        val speedText = when (pointerSpeedMode) {
-            0 -> "Slow"
-            2 -> "Fast"
-            else -> "Normal"
-        }
-        val items = arrayOf(
-            "Night Dimmer: $dimText",
-            "Warm Eye Filter: ${if (warmFilter) "ON" else "OFF"}",
-            "Pointer Speed: $speedText"
-        )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Display & Pointer")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> {
-                        dimmerLevel = (dimmerLevel + 1) % 4
-                        prefs.edit().putInt("dimmer_level", dimmerLevel).apply()
-                        applyDimmer()
-                        showDisplayDialog()
-                    }
-                    1 -> {
-                        warmFilter = !warmFilter
-                        prefs.edit().putBoolean("warm_filter", warmFilter).apply()
-                        applyDimmer()
-                        showDisplayDialog()
-                    }
-                    2 -> {
-                        pointerSpeedMode = (pointerSpeedMode + 1) % 3
-                        prefs.edit().putInt("pointer_speed", pointerSpeedMode).apply()
-                        showDisplayDialog()
-                    }
-                }
-            }
-            .setNegativeButton("Done", null)
-            .show()
-    }
-
-    private fun showSleepTimerDialog() {
-        val labels = arrayOf("Off", "15 minutes", "30 minutes", "60 minutes", "90 minutes")
-        val mins = intArrayOf(0, 15, 30, 60, 90)
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sleep Timer")
-            .setItems(labels) { _, i ->
-                handler.removeCallbacks(sleepRunnable)
-                val m = mins[i]
-                if (m == 0) {
-                    sleepEndTimeMs = 0L
-                    Toast.makeText(this, "Sleep timer turned off", Toast.LENGTH_SHORT).show()
-                } else {
-                    val delay = m * 60_000L
-                    sleepEndTimeMs = SystemClock.uptimeMillis() + delay
-                    handler.postDelayed(sleepRunnable, delay)
-                    Toast.makeText(this, "App will sleep in $m min", Toast.LENGTH_SHORT).show()
-                }
-            }
-            .show()
-    }
-
-    private fun showSitesAndBrowserDialog() {
-        val uaName = when (uaMode) {
-            1 -> "Android TV"
-            2 -> "Mobile"
-            else -> "Desktop Linux"
-        }
-        val items = arrayOf(
-            "Open / Add Custom Streaming Site",
-            "Saved Sites",
-            "Set Current Page as Home",
-            "Reset Home to PirateBot Default",
-            "Ad & Popup Blocker: ${if (adBlockEnabled) "ON" else "OFF"}",
-            "Browser Mode (User-Agent): $uaName"
-        )
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Sites & Browser")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> showAddCustomSiteDialog()
-                    1 -> showSavedSitesDialog()
-                    2 -> {
-                        val cur = webView.url
-                        if (isValidWebUrl(cur)) {
-                            homeUrl = cur!!
-                            prefs.edit().putString("home_url", homeUrl).apply()
-                            rebuildAllowedDomains()
-                            Toast.makeText(this, "Home updated", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                    3 -> {
-                        homeUrl = defaultHomeUrl
-                        prefs.edit().putString("home_url", homeUrl).apply()
-                        rebuildAllowedDomains()
-                        loadTargetUrl(homeUrl)
-                        Toast.makeText(this, "Home reset to default", Toast.LENGTH_SHORT).show()
-                    }
-                    4 -> {
-                        adBlockEnabled = !adBlockEnabled
-                        prefs.edit().putBoolean("adblock", adBlockEnabled).apply()
-                        Toast.makeText(
-                            this,
-                            "Ad-Blocker ${if (adBlockEnabled) "ON" else "OFF"} - reloading",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                        webView.reload()
-                    }
-                    5 -> {
-                        uaMode = (uaMode + 1) % 3
-                        prefs.edit().putInt("ua_mode", uaMode).apply()
-                        webView.settings.userAgentString = getUserAgent()
-                        Toast.makeText(this, "Switched mode - reloading", Toast.LENGTH_SHORT).show()
-                        webView.reload()
-                    }
-                }
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showAddCustomSiteDialog() {
-        val input = EditText(this).apply {
-            hint = "example.com"
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Enter Streaming Site URL")
-            .setView(input)
-            .setPositiveButton("Open & Save") { _, _ ->
-                val raw = input.text?.toString()?.trim().orEmpty()
-                if (raw.isNotEmpty()) {
-                    val fullUrl = normalizeUrl(raw)
-                    val host = Uri.parse(fullUrl).host ?: fullUrl
-                    customSitesList.removeAll { it.second == fullUrl }
-                    customSitesList.add(0, host to fullUrl)
-                    if (customSitesList.size > 15) {
-                        customSitesList.subList(15, customSitesList.size).clear()
-                    }
-                    rebuildAllowedDomains()
-                    savePairListAsync("custom_sites", "name", "url", ArrayList(customSitesList))
-                    exitFullscreen()
-                    loadTargetUrl(fullUrl)
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showSavedSitesDialog() {
-        val names = Array(customSitesList.size + 1) { i ->
-            if (i == 0) "PirateBot (Default)"
-            else customSitesList[i - 1].first.ifEmpty { "Saved Site" }
-        }
-        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Switch Site")
-            .setItems(names) { _, idx ->
-                val url = if (idx == 0) defaultHomeUrl
-                else customSitesList.getOrNull(idx - 1)?.second.orEmpty()
-                if (url.isNotEmpty()) {
-                    exitFullscreen()
-                    loadTargetUrl(url)
-                }
-            }
-            .setNeutralButton("Clear Custom") { _, _ ->
-                customSitesList.clear()
-                rebuildAllowedDomains()
-                prefs.edit().remove("custom_sites").apply()
-                Toast.makeText(this, "Custom sites cleared", Toast.LENGTH_SHORT).show()
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    // --- Hardware Pointer, Hover, Touch & Scroll Helpers ---
-
-    private fun positionCursor() {
-        cursorView.translationX = cursorX - cursorView.pad
-        cursorView.translationY = cursorY - cursorView.pad
-    }
-
-    private fun ensureMotionLoopRunning() {
-        if (!isLoopRunning) {
-            isLoopRunning = true
-            lastFrameNanos = 0L
-            choreographer.postFrameCallback(frameCallback)
-        }
-    }
-
-    private fun stopMotionLoop(sendFinalHover: Boolean = true) {
-        moveUp = false
-        moveDown = false
-        moveLeft = false
-        moveRight = false
-        holdTimeMs = 0f
-        edgeHoldMs = 0f
-        scrollAccY = 0f
-        smoothScrollRemaining = 0f
-        if (isLoopRunning) {
-            isLoopRunning = false
-            choreographer.removeFrameCallback(frameCallback)
-        }
-        lastFrameNanos = 0L
-        if (sendFinalHover && isCursorVisible) {
-            sendHoverMove(cursorX, cursorY)
-        }
-    }
-
-    private fun dispatchHover(action: Int, x: Float, y: Float) {
-        val targetView = fullscreenVideoView ?: webView
-        val now = SystemClock.uptimeMillis()
-        hoverCoords[0].x = x
-        hoverCoords[0].y = y
-        val event = MotionEvent.obtain(
-            now, now, action, 1, hoverProps, hoverCoords,
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
-        )
-        try {
-            targetView.dispatchGenericMotionEvent(event)
-        } finally {
-            event.recycle()
-        }
-    }
-
-    private fun dispatchTouch(
-        targetView: View,
-        action: Int,
-        downTime: Long,
-        eventTime: Long,
-        x: Float,
-        y: Float
-    ) {
-        touchCoords[0].x = x
-        touchCoords[0].y = y
-        touchCoords[0].pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
-        val event = MotionEvent.obtain(
-            downTime, eventTime, action, 1, touchProps, touchCoords,
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
-        )
-        try {
-            targetView.dispatchTouchEvent(event)
-        } finally {
-            event.recycle()
-        }
-    }
-
-    private fun sendHoverMove(x: Float, y: Float) {
-        if (!isHoverActive) {
-            isHoverActive = true
-            dispatchHover(MotionEvent.ACTION_HOVER_ENTER, x, y)
-        }
-        dispatchHover(MotionEvent.ACTION_HOVER_MOVE, x, y)
-    }
-
-    private fun clearHover() {
-        if (!isHoverActive) return
-        isHoverActive = false
-        dispatchHover(MotionEvent.ACTION_HOVER_EXIT, cursorX, cursorY)
-    }
-
-    private fun showCursor() {
-        handler.removeCallbacks(hideCursorRunnable)
-        if (!isCursorVisible) {
-            isCursorVisible = true
-            cursorView.visibility = View.VISIBLE
-            if (fullscreenVideoView != null) sendHoverMove(cursorX, cursorY)
-        }
-        positionCursor()
-        handler.postDelayed(hideCursorRunnable, 5000L)
-    }
-
-    private fun hideVirtualCursorSilently() {
-        stopMotionLoop(sendFinalHover = false)
-        handler.removeCallbacks(hideCursorRunnable)
-        if (isCursorVisible) {
-            isCursorVisible = false
-            cursorView.visibility = View.GONE
-        }
-    }
-
-    private fun scrollPage(deltaY: Int) {
-        val prevY = webView.scrollY
-        webView.scrollBy(0, deltaY)
-        val now = SystemClock.uptimeMillis()
-        if (webView.scrollY == prevY && now - lastInnerScrollTime > 180L) {
-            lastInnerScrollTime = now
-            val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-            val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-            val rx = cursorX / w
-            val ry = cursorY / h
-            val jsDelta = deltaY * 3
-            runJs(
-                "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
-            )
-        }
-    }
-
-    private fun togglePlayPause() {
-        runJs("(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})();")
-    }
-
-    private fun seekVideo(seconds: Int) {
-        runJs("(function(){var v=document.querySelector('video');if(v){v.currentTime=Math.max(0,v.currentTime+$seconds);}})();")
-    }
-
-    private fun flushCookiesAsync() {
-        bgExecutor.execute {
-            try {
-                CookieManager.getInstance().flush()
-            } catch (_: Exception) {
-            }
-        }
-    }
-
-    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
-        if (ev.deviceId > 0 && (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
-            hideVirtualCursorSilently()
-        }
-        return super.dispatchGenericMotionEvent(ev)
-    }
-
-    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.deviceId > 0) {
-            hideVirtualCursorSilently()
-        }
-        return super.dispatchTouchEvent(ev)
-    }
-
-    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        val keyCode = event.keyCode
-
-        if (keyCode == KeyEvent.KEYCODE_MENU ||
-            keyCode == KeyEvent.KEYCODE_INFO ||
-            keyCode == KeyEvent.KEYCODE_GUIDE ||
-            keyCode == KeyEvent.KEYCODE_SETTINGS ||
-            keyCode == KeyEvent.KEYCODE_BOOKMARK
-        ) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                showTvMenu()
-            }
-            return true
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_SEARCH) {
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                focusSearchBar()
-            }
-            return true
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining - 320f).coerceAtLeast(-1200f)
-                ensureMotionLoopRunning()
-            }
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                smoothScrollRemaining = (smoothScrollRemaining + 320f).coerceAtMost(1200f)
-                ensureMotionLoopRunning()
-            }
-            return true
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_BACK) {
-            if (event.action == KeyEvent.ACTION_DOWN) {
-                if (event.repeatCount == 1) {
-                    backLongPressHandled = true
-                    showTvMenu()
-                }
-                return true
-            } else if (event.action == KeyEvent.ACTION_UP) {
-                if (backLongPressHandled) {
-                    backLongPressHandled = false
-                    return true
-                }
-                if (fullscreenVideoView != null) {
-                    exitFullscreen()
-                    return true
-                }
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                    return true
-                }
-                if (!isHomeUrl(webView.url)) {
-                    prefs.edit().putString("last_url", homeUrl).apply()
-                    loadTargetUrl(homeUrl)
-                    Toast.makeText(this, "Returning to Home", Toast.LENGTH_SHORT).show()
-                    return true
-                }
-                val now = SystemClock.uptimeMillis()
-                if (now - lastBackExitPress < 2000L) {
-                    finish()
-                } else {
-                    lastBackExitPress = now
-                    Toast.makeText(this, "Press BACK again to exit", Toast.LENGTH_SHORT).show()
-                }
-                return true
-            }
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
-        ) {
-            if (event.action == KeyEvent.ACTION_UP) togglePlayPause()
-            return true
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD
-        ) {
-            if (event.action == KeyEvent.ACTION_UP) seekVideo(10)
-            return true
-        }
-
-        if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
-            keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD
-        ) {
-            if (event.action == KeyEvent.ACTION_UP) seekVideo(-10)
-            return true
-        }
-
-        when (keyCode) {
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = true
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = true
-                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = true
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = true
-                    }
-                    showCursor()
-                    ensureMotionLoopRunning()
-                } else if (event.action == KeyEvent.ACTION_UP) {
-                    when (keyCode) {
-                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = false
-                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = false
-                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = false
-                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = false
-                    }
-                    if (!moveUp && !moveDown && !moveLeft && !moveRight) {
-                        holdTimeMs = 0f
-                        edgeHoldMs = 0f
-                        scrollAccY = 0f
-                        if (isCursorVisible) sendHoverMove(cursorX, cursorY)
-                        handler.postDelayed(hideCursorRunnable, 5000L)
-                    }
-                }
-                return true
-            }
-
-            KeyEvent.KEYCODE_DPAD_CENTER,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_NUMPAD_ENTER,
-            KeyEvent.KEYCODE_BUTTON_A -> {
-                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
-                    showCursor()
-                    simulateTouchClick(cursorX, cursorY)
-                }
-                return true
-            }
-        }
-
-        return super.dispatchKeyEvent(event)
-    }
-
-    private fun simulateTouchClick(x: Float, y: Float) {
-        // Stop any leftover scroll drift so the movie card stays under the tip
-        smoothScrollRemaining = 0f
-        scrollAccY = 0f
-        pendingClickUp?.let { handler.removeCallbacks(it) }
-
-        val targetView = fullscreenVideoView ?: webView
-        val downTime = SystemClock.uptimeMillis()
-
-        // Brief visual tap feedback on the pointer
-        cursorView.scaleX = 0.82f
-        cursorView.scaleY = 0.82f
-
-        // Blur stale top-of-page links so WebView never jumps back up on click
-        if (fullscreenVideoView == null) {
-            runJs(
-                "(function(){var a=document.activeElement;if(a&&a.tagName!=='INPUT'&&a.tagName!=='TEXTAREA'&&!a.isContentEditable){a.blur();}})();"
-            )
-        }
-
-        dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, x, y)
-
-        val upTask = Runnable {
-            pendingClickUp = null
-            cursorView.scaleX = 1f
-            cursorView.scaleY = 1f
-            val upTime = SystemClock.uptimeMillis()
-            dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, upTime, x, y)
-
-            if (fullscreenVideoView == null) {
-                val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
-                val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
-                val rx = x / w
-                val ry = y / h
-                webView.evaluateJavascript(
-                    "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable)){e.focus();return true;}return false;})();"
-                ) { result ->
-                    if (result == "true") {
-                        webView.requestFocus()
-                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                        imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
-                    }
-                }
-            }
-        }
-        pendingClickUp = upTask
-        handler.postDelayed(upTask, 45L)
-    }
-
-    override fun onWindowFocusChanged(hasFocus: Boolean) {
-        super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
-            applyImmersiveMode()
-        } else {
-            stopMotionLoop(sendFinalHover = false)
-            clearHover()
-        }
-    }
-
-    override fun onPause() {
-        pendingClickUp?.let { handler.removeCallbacks(it) }
-        pendingClickUp = null
-        cursorView.scaleX = 1f
-        cursorView.scaleY = 1f
-        stopMotionLoop(sendFinalHover = false)
-        clearHover()
-        savePageVisit(webView.url, webView.title)
-        flushCookiesAsync()
-        webView.onPause()
-        webView.pauseTimers()
-        super.onPause()
-    }
-
-    override fun onResume() {
-        super.onResume()
-        applyImmersiveMode()
-        webView.onResume()
-        webView.resumeTimers()
-    }
-
-    override fun onTrimMemory(level: Int) {
-        super.onTrimMemory(level)
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
-        ) {
-            webView.clearCache(false)
-        }
-    }
-
-    override fun onDestroy() {
-        pendingClickUp?.let { handler.removeCallbacks(it) }
-        pendingClickUp = null
-        stopMotionLoop(sendFinalHover = false)
-        clearHover()
-        handler.removeCallbacks(hideCursorRunnable)
-        handler.removeCallbacks(sleepRunnable)
-        flushCookiesAsync()
-        bgExecutor.shutdown()
-        try {
-            webContainer.removeAllViews()
-            webView.stopLoading()
-            webView.clearHistory()
-            webView.clearCache(false)
-            webView.destroy()
-        } catch (_: Exception) {
-        }
-        super.onDestroy()
-    }
-
-    inner class CursorView(context: Activity) : View(context) {
-        private val scale = (context.resources.displayMetrics.density * 0.9f).coerceIn(1f, 1.8f)
-        val pad = 3f * scale
-        val viewW = (24f * scale).roundToInt()
-        val viewH = (34f * scale).roundToInt()
-
-        private val arrowPath = Path().apply {
-            moveTo(pad, pad)
-            lineTo(pad, pad + 24f * scale)
-            lineTo(pad + 6.5f * scale, pad + 18.5f * scale)
-            lineTo(pad + 12f * scale, pad + 28f * scale)
-            lineTo(pad + 15.5f * scale, pad + 26f * scale)
-            lineTo(pad + 10f * scale, pad + 16.5f * scale)
-            lineTo(pad + 18f * scale, pad + 16.5f * scale)
-            close()
-        }
-
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
-            style = Paint.Style.FILL
-        }
-
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK
-            style = Paint.Style.STROKE
-            strokeWidth = 2.2f * scale
-            strokeJoin = Paint.Join.ROUND
-        }
-
-        override fun hasOverlappingRendering(): Boolean = false
-
-        override fun onDraw(canvas: Canvas) {
-            canvas.drawPath(arrowPath, fillPaint)
-            canvas.drawPath(arrowPath, strokePaint)
-        }
-    }
-}
+                    var r = inputs[i].getBoundingClient
