@@ -11,8 +11,8 @@ android {
         applicationId "com.lightweight.tvbrowser"
         minSdk 26
         targetSdk 34
-        versionCode 2
-        versionName "2.0"
+        versionCode 4
+        versionName "3.1"
         resourceConfigurations += ["en"]
     }
 
@@ -24,6 +24,11 @@ android {
         shaders false
     }
 
+    dependenciesInfo {
+        includeInApk = false
+        includeInBundle = false
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
@@ -31,6 +36,11 @@ android {
 
     kotlinOptions {
         jvmTarget = '17'
+        freeCompilerArgs += [
+            '-Xno-param-assertions',
+            '-Xno-call-assertions',
+            '-Xno-receiver-assertions'
+        ]
     }
 
     buildTypes {
