@@ -43,6 +43,7 @@ import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.net.InetAddress
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -67,6 +68,7 @@ class MainActivity : Activity() {
 
     private val defaultHomeUrl = "https://theogpiratebot.online/"
     private val emptyBytes = ByteArray(0)
+    private val blockedHeaders = mapOf("Cache-Control" to "public, max-age=86400")
 
     private var homeUrl = defaultHomeUrl
     private var activeRootDomain = "theogpiratebot.online"
@@ -75,11 +77,12 @@ class MainActivity : Activity() {
     private var lastSavedHistoryTitle = ""
     private var isLowRam = true
 
-    // Cached lists to avoid JSON parsing on the UI thread
+    // Cached lists and O(1) network lookup caches
     private val historyList = ArrayList<Pair<String, String>>(32)
     private val favoritesList = ArrayList<Pair<String, String>>(42)
     private val customSitesList = ArrayList<Pair<String, String>>(16)
     private val allowedRootDomains = ConcurrentHashMap.newKeySet<String>()
+    private val hostVerdictCache = ConcurrentHashMap<String, Boolean>(128)
 
     // User preferences
     @Volatile
@@ -91,7 +94,7 @@ class MainActivity : Activity() {
     private var videoFitMode = 0     // 0 = contain, 1 = cover, 2 = fill
     private var playbackSpeed = 1.0f
 
-    // VSYNC-locked pointer and smooth scroll state
+    // VSYNC-locked pointer and scroll state
     private var cursorX = 640f
     private var cursorY = 360f
     private var moveUp = false
@@ -99,6 +102,7 @@ class MainActivity : Activity() {
     private var moveLeft = false
     private var moveRight = false
     private var holdTimeMs = 0f
+    private var edgeHoldMs = 0f
     private var scrollAccY = 0f
     private var smoothScrollRemaining = 0f
     private var lastFrameNanos = 0L
@@ -110,8 +114,9 @@ class MainActivity : Activity() {
     private var backLongPressHandled = false
     private var lastBackExitPress = 0L
     private var sleepEndTimeMs = 0L
+    private var pendingClickUp: Runnable? = null
 
-    // Reused hover objects to prevent per-frame allocations
+    // Reused input objects to prevent GC pauses
     private val hoverProps = arrayOf(
         MotionEvent.PointerProperties().apply {
             id = 0
@@ -121,6 +126,18 @@ class MainActivity : Activity() {
     private val hoverCoords = arrayOf(
         MotionEvent.PointerCoords().apply {
             pressure = 0f
+            size = 1f
+        }
+    )
+    private val touchProps = arrayOf(
+        MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        }
+    )
+    private val touchCoords = arrayOf(
+        MotionEvent.PointerCoords().apply {
+            pressure = 1f
             size = 1f
         }
     )
@@ -142,7 +159,9 @@ class MainActivity : Activity() {
         "coinhive.com", "coin-hive.com", "authedmine.com", "cryptoloot.pro",
         "jsecoin.com", "admaven.com", "adcash.com", "bidvertiser.com",
         "mgid.com", "revcontent.com", "propellerclick.com", "ero-advertising.com",
-        "juicyads.in", "pushame.com", "notifpush.com", "adspyglass.com"
+        "juicyads.in", "pushame.com", "notifpush.com", "adspyglass.com",
+        "quantserve.com", "amazon-adsystem.com", "adsrvr.org", "casalemedia.com",
+        "smartadserver.com", "yieldmo.com", "spotxchange.com", "teads.tv"
     )
 
     private val hideCursorRunnable = Runnable {
@@ -173,36 +192,30 @@ class MainActivity : Activity() {
 
             var keepRunning = false
 
-            // 1. Hardware-translated pointer movement (zero onDraw/invalidate)
+            // 1. Hardware-translated pointer movement (zero redraws)
             if (moveUp || moveDown || moveLeft || moveRight) {
                 keepRunning = true
                 val maxW = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
                 val maxH = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
                 val speedMult = when (pointerSpeedMode) {
                     0 -> 0.65f
-                    2 -> 1.45f
+                    2 -> 1.4f
                     else -> 1.0f
                 }
 
                 holdTimeMs += dtMs
-                val t = (holdTimeMs / 340f).coerceIn(0f, 1f)
+                val t = (holdTimeMs / 360f).coerceIn(0f, 1f)
                 val eased = t * t * (3f - 2f * t)
-                val step = ((5.5f + 22.5f * eased) * speedMult) * dtScale
+                val step = ((5f + 20f * eased) * speedMult) * dtScale
 
-                var edgeScrolling = false
+                var atEdgeDir = 0
                 if (moveUp) {
                     cursorY = (cursorY - step).coerceAtLeast(0f)
-                    if (fullscreenVideoView == null && cursorY <= maxH * 0.05f) {
-                        edgeScrolling = true
-                        scrollAccY -= (26f * speedMult) * dtScale
-                    }
+                    if (fullscreenVideoView == null && cursorY <= maxH * 0.04f) atEdgeDir = -1
                 }
                 if (moveDown) {
                     cursorY = (cursorY + step).coerceAtMost(maxH)
-                    if (fullscreenVideoView == null && cursorY >= maxH * 0.95f) {
-                        edgeScrolling = true
-                        scrollAccY += (26f * speedMult) * dtScale
-                    }
+                    if (fullscreenVideoView == null && cursorY >= maxH * 0.96f) atEdgeDir = 1
                 }
                 if (moveLeft) {
                     cursorX = (cursorX - step).coerceAtLeast(0f)
@@ -213,22 +226,32 @@ class MainActivity : Activity() {
 
                 positionCursor()
 
-                if (edgeScrolling) {
-                    val dy = scrollAccY.toInt()
-                    if (dy != 0) {
-                        scrollAccY -= dy
-                        scrollPage(dy)
+                // 180ms edge hold guard so clicking bottom/top items never scrolls the page away
+                if (atEdgeDir != 0) {
+                    edgeHoldMs += dtMs
+                    if (edgeHoldMs >= 180f) {
+                        scrollAccY += (atEdgeDir * 24f * speedMult) * dtScale
+                        val dy = scrollAccY.toInt()
+                        if (dy != 0) {
+                            scrollAccY -= dy
+                            scrollPage(dy)
+                        }
                     }
                 } else {
-                    val now = SystemClock.uptimeMillis()
-                    val hoverInterval = if (fullscreenVideoView != null) 48L else 140L
-                    if (now - lastHoverTime >= hoverInterval) {
-                        lastHoverTime = now
-                        sendHoverMove(cursorX, cursorY)
+                    edgeHoldMs = 0f
+                    scrollAccY = 0f
+                    // Live hover only in fullscreen video so poster grids stay 60fps
+                    if (fullscreenVideoView != null) {
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastHoverTime >= 50L) {
+                            lastHoverTime = now
+                            sendHoverMove(cursorX, cursorY)
+                        }
                     }
                 }
             } else {
                 holdTimeMs = 0f
+                edgeHoldMs = 0f
                 scrollAccY = 0f
             }
 
@@ -265,6 +288,12 @@ class MainActivity : Activity() {
         prefs = getSharedPreferences("tv_prefs", Context.MODE_PRIVATE)
         loadSavedSettings()
         detectDeviceTier()
+
+        // Warm Android's DNS cache in parallel while Chromium WebView boots
+        val initialTarget = prefs.getString("last_url", null)
+            ?.takeIf { isValidWebUrl(it) && !isHomeUrl(it) }
+            ?: homeUrl
+        preResolveDnsAsync(initialTarget)
 
         rootLayout = FrameLayout(this)
         webContainer = FrameLayout(this).apply {
@@ -322,16 +351,23 @@ class MainActivity : Activity() {
             showCursor()
         }
 
-        val lastUrl = prefs.getString("last_url", null)
-        if (!lastUrl.isNullOrBlank() && isValidWebUrl(lastUrl) && !isHomeUrl(lastUrl)) {
+        if (initialTarget != homeUrl) {
             Toast.makeText(
                 this,
                 "Resuming where you left off (Hold BACK for TV Menu)",
                 Toast.LENGTH_LONG
             ).show()
-            loadTargetUrl(lastUrl)
-        } else {
-            loadTargetUrl(homeUrl)
+        }
+        loadTargetUrl(initialTarget)
+    }
+
+    private fun preResolveDnsAsync(url: String) {
+        val host = Uri.parse(url).host ?: return
+        bgExecutor.execute {
+            try {
+                InetAddress.getByName(host)
+            } catch (_: Exception) {
+            }
         }
     }
 
@@ -468,6 +504,21 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun blockedResponse(): WebResourceResponse =
+        WebResourceResponse("text/plain", "utf-8", 204, "No Content", blockedHeaders, ByteArrayInputStream(emptyBytes))
+
+    private fun isFastMediaPath(path: String): Boolean {
+        val len = path.length
+        if (len < 4) return false
+        return path.endsWith(".ts", true) ||
+            path.endsWith(".m4s", true) ||
+            path.endsWith(".m3u8", true) ||
+            path.endsWith(".mp4", true) ||
+            path.endsWith(".webm", true) ||
+            path.endsWith(".vtt", true) ||
+            path.endsWith(".aac", true)
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun initWebView() {
         fullscreenVideoView = null
@@ -509,6 +560,10 @@ class MainActivity : Activity() {
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
         settings.offscreenPreRaster = false
+        // Stop WebView from snapping focus/scroll back to the top banner
+        settings.setNeedInitialFocus(false)
+        // Skip Google Safe Browsing network/IPC checks on Android 8+
+        settings.safeBrowsingEnabled = false
 
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
 
@@ -522,23 +577,28 @@ class MainActivity : Activity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                if (!adBlockEnabled) return super.shouldInterceptRequest(view, request)
+                if (!adBlockEnabled) return null
                 val uri = request?.url ?: return null
-                if (isBlockedHost(uri.host)) {
-                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
+                val host = uri.host ?: return null
+
+                if (isBlockedHostCached(host)) {
+                    return blockedResponse()
                 }
-                val path = uri.path
-                if (path != null && path.length > 5) {
-                    val lp = path.lowercase()
-                    if (lp.contains("/popunder") ||
-                        lp.contains("/pagead/") ||
-                        lp.contains("/ads.js") ||
-                        lp.contains("popads")
-                    ) {
-                        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(emptyBytes))
-                    }
+
+                val path = uri.path ?: return null
+                if (path.length <= 5 || isFastMediaPath(path)) return null
+
+                val lp = path.lowercase()
+                if (lp.contains("/popunder") ||
+                    lp.contains("/pagead/") ||
+                    lp.contains("/ads.js") ||
+                    lp.contains("popads") ||
+                    lp.contains("/prebid") ||
+                    lp.contains("/doubleclick")
+                ) {
+                    return blockedResponse()
                 }
-                return super.shouldInterceptRequest(view, request)
+                return null
             }
 
             override fun shouldOverrideUrlLoading(
@@ -551,7 +611,7 @@ class MainActivity : Activity() {
                 if (scheme != "http" && scheme != "https") return true
 
                 val host = uri.host?.lowercase().orEmpty()
-                if (adBlockEnabled && isBlockedHost(host)) return true
+                if (adBlockEnabled && isBlockedHostCached(host)) return true
                 if (!req.isForMainFrame) return false
                 if (isAllowedMainHost(host)) return false
 
@@ -787,15 +847,22 @@ class MainActivity : Activity() {
         Toast.makeText(this, "Added to Favorites: $title", Toast.LENGTH_SHORT).show()
     }
 
-    private fun isBlockedHost(host: String?): Boolean {
-        if (host.isNullOrEmpty()) return false
+    private fun isBlockedHostCached(host: String): Boolean {
+        hostVerdictCache[host]?.let { return it }
         var h = host.lowercase()
+        var blocked = false
         while (true) {
-            if (blockedHosts.contains(h)) return true
+            if (blockedHosts.contains(h)) {
+                blocked = true
+                break
+            }
             val dot = h.indexOf('.')
-            if (dot < 0) return false
+            if (dot < 0) break
             h = h.substring(dot + 1)
         }
+        if (hostVerdictCache.size > 512) hostVerdictCache.clear()
+        hostVerdictCache[host] = blocked
+        return blocked
     }
 
     private fun exitFullscreen() {
@@ -828,7 +895,7 @@ class MainActivity : Activity() {
             "html,body{scroll-behavior:auto!important}*:not(video){backdrop-filter:none!important;-webkit-backdrop-filter:none!important}"
         }
         val adCss = if (adBlockEnabled) {
-            "iframe[src*=\"ads\"],div[id*=\"ad-\"],div[class*=\"ad-\"],.adsbox{display:none!important}"
+            """iframe[src*="ads"],div[id*="ad-"],div[class*="ad-"],.adsbox{display:none!important}"""
         } else {
             ""
         }
@@ -842,6 +909,12 @@ class MainActivity : Activity() {
                 }
                 s.textContent = '$gpuCss$adCss video{object-fit:$fitCss!important}';
                 window.open = function() { return null; };
+                try {
+                    navigator.sendBeacon = function() { return true; };
+                    if (navigator.serviceWorker && navigator.serviceWorker.register) {
+                        navigator.serviceWorker.register = function() { return Promise.reject(); };
+                    }
+                } catch (e) {}
 
                 var cleanNode = function(root) {
                     if (!root || root.nodeType !== 1) return;
@@ -874,14 +947,31 @@ class MainActivity : Activity() {
                 };
 
                 if (!window._tvObserver && document.body) {
+                    var pending = [];
+                    var flushTimer = null;
+                    var sweep = function() {
+                        flushTimer = null;
+                        if (document.fullscreenElement || document.webkitFullscreenElement) {
+                            pending.length = 0;
+                            return;
+                        }
+                        var batch = pending.splice(0, 20);
+                        for (var b = 0; b < batch.length; b++) {
+                            cleanNode(batch[b]);
+                        }
+                        pending.length = 0;
+                    };
                     cleanNode(document.body);
                     window._tvObserver = new MutationObserver(function(mutations) {
                         if (document.fullscreenElement || document.webkitFullscreenElement) return;
-                        for (var m = 0; m < mutations.length; m++) {
+                        for (var m = 0; m < mutations.length && pending.length < 25; m++) {
                             var added = mutations[m].addedNodes;
-                            for (var n = 0; n < added.length; n++) {
-                                if (added[n].nodeType === 1) cleanNode(added[n]);
+                            for (var n = 0; n < added.length && pending.length < 25; n++) {
+                                if (added[n].nodeType === 1) pending.push(added[n]);
                             }
+                        }
+                        if (pending.length > 0 && !flushTimer) {
+                            flushTimer = setTimeout(sweep, 1100);
                         }
                     });
                     window._tvObserver.observe(document.body, { childList: true, subtree: true });
@@ -893,7 +983,7 @@ class MainActivity : Activity() {
                     var savePos = function(force) {
                         try {
                             var now = Date.now();
-                            if (!force && now - lastSave < 8000) return;
+                            if (!force && now - lastSave < 15000) return;
                             var v = document.querySelector('video');
                             if (v && isFinite(v.duration) && v.duration > 120 && v.currentTime > 10) {
                                 lastSave = now;
@@ -922,8 +1012,9 @@ class MainActivity : Activity() {
                     };
                     document.addEventListener('loadedmetadata', restorePos, true);
                     document.addEventListener('canplay', restorePos, true);
-                    document.addEventListener('timeupdate', function() { savePos(false); }, true);
                     document.addEventListener('pause', function() { savePos(true); }, true);
+                    document.addEventListener('ended', function() { savePos(true); }, true);
+                    setInterval(function() { savePos(false); }, 15000);
                 }
             })();
         """.trimIndent()
@@ -959,6 +1050,7 @@ class MainActivity : Activity() {
         """.trimIndent()
         webView.evaluateJavascript(js) { found ->
             if (found == "true") {
+                webView.requestFocus()
                 val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
             } else {
@@ -1008,9 +1100,9 @@ class MainActivity : Activity() {
                     4 -> showSleepTimerDialog()
                     5 -> showSitesAndBrowserDialog()
                     6 -> {
-                        webView.clearCache(true)
+                        webView.clearCache(false)
                         flushCookiesAsync()
-                        Toast.makeText(this, "Cache cleared (${formatRamStatus()})", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "Memory trimmed (${formatRamStatus()})", Toast.LENGTH_SHORT).show()
                         webView.reload()
                     }
                     7 -> {
@@ -1300,7 +1392,7 @@ class MainActivity : Activity() {
             .show()
     }
 
-    // --- Hardware Pointer, Hover & Scroll Helpers ---
+    // --- Hardware Pointer, Hover, Touch & Scroll Helpers ---
 
     private fun positionCursor() {
         cursorView.translationX = cursorX - cursorView.pad
@@ -1321,6 +1413,7 @@ class MainActivity : Activity() {
         moveLeft = false
         moveRight = false
         holdTimeMs = 0f
+        edgeHoldMs = 0f
         scrollAccY = 0f
         smoothScrollRemaining = 0f
         if (isLoopRunning) {
@@ -1349,6 +1442,28 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun dispatchTouch(
+        targetView: View,
+        action: Int,
+        downTime: Long,
+        eventTime: Long,
+        x: Float,
+        y: Float
+    ) {
+        touchCoords[0].x = x
+        touchCoords[0].y = y
+        touchCoords[0].pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+        val event = MotionEvent.obtain(
+            downTime, eventTime, action, 1, touchProps, touchCoords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+        )
+        try {
+            targetView.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
     private fun sendHoverMove(x: Float, y: Float) {
         if (!isHoverActive) {
             isHoverActive = true
@@ -1368,7 +1483,7 @@ class MainActivity : Activity() {
         if (!isCursorVisible) {
             isCursorVisible = true
             cursorView.visibility = View.VISIBLE
-            sendHoverMove(cursorX, cursorY)
+            if (fullscreenVideoView != null) sendHoverMove(cursorX, cursorY)
         }
         positionCursor()
         handler.postDelayed(hideCursorRunnable, 5000L)
@@ -1387,14 +1502,15 @@ class MainActivity : Activity() {
         val prevY = webView.scrollY
         webView.scrollBy(0, deltaY)
         val now = SystemClock.uptimeMillis()
-        if (webView.scrollY == prevY && now - lastInnerScrollTime > 120L) {
+        if (webView.scrollY == prevY && now - lastInnerScrollTime > 180L) {
             lastInnerScrollTime = now
-            val density = resources.displayMetrics.density
-            val cssX = cursorX / density
-            val cssY = cursorY / density
+            val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+            val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+            val rx = cursorX / w
+            val ry = cursorY / h
             val jsDelta = deltaY * 3
             runJs(
-                "(function(){var e=document.elementFromPoint($cssX,$cssY);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
+                "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
             )
         }
     }
@@ -1549,6 +1665,7 @@ class MainActivity : Activity() {
                     }
                     if (!moveUp && !moveDown && !moveLeft && !moveRight) {
                         holdTimeMs = 0f
+                        edgeHoldMs = 0f
                         scrollAccY = 0f
                         if (isCursorVisible) sendHoverMove(cursorX, cursorY)
                         handler.postDelayed(hideCursorRunnable, 5000L)
@@ -1557,7 +1674,10 @@ class MainActivity : Activity() {
                 return true
             }
 
-            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER -> {
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BUTTON_A -> {
                 if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
                     showCursor()
                     simulateTouchClick(cursorX, cursorY)
@@ -1570,28 +1690,52 @@ class MainActivity : Activity() {
     }
 
     private fun simulateTouchClick(x: Float, y: Float) {
-        val targetView = fullscreenVideoView ?: webView
-        targetView.requestFocus()
-        sendHoverMove(x, y)
-        val downTime = SystemClock.uptimeMillis()
-        val downEvent = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0)
-        val upEvent = MotionEvent.obtain(downTime, downTime + 40L, MotionEvent.ACTION_UP, x, y, 0)
-        targetView.dispatchTouchEvent(downEvent)
-        targetView.dispatchTouchEvent(upEvent)
-        downEvent.recycle()
-        upEvent.recycle()
+        // Stop any leftover scroll drift so the movie card stays under the tip
+        smoothScrollRemaining = 0f
+        scrollAccY = 0f
+        pendingClickUp?.let { handler.removeCallbacks(it) }
 
+        val targetView = fullscreenVideoView ?: webView
+        val downTime = SystemClock.uptimeMillis()
+
+        // Brief visual tap feedback on the pointer
+        cursorView.scaleX = 0.82f
+        cursorView.scaleY = 0.82f
+
+        // Blur stale top-of-page links so WebView never jumps back up on click
         if (fullscreenVideoView == null) {
-            val density = resources.displayMetrics.density
-            webView.evaluateJavascript(
-                "(function(){var e=document.elementFromPoint(${x / density},${y / density});return !!(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable));})();"
-            ) { result ->
-                if (result == "true") {
-                    val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                    imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+            runJs(
+                "(function(){var a=document.activeElement;if(a&&a.tagName!=='INPUT'&&a.tagName!=='TEXTAREA'&&!a.isContentEditable){a.blur();}})();"
+            )
+        }
+
+        dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, x, y)
+
+        val upTask = Runnable {
+            pendingClickUp = null
+            cursorView.scaleX = 1f
+            cursorView.scaleY = 1f
+            val upTime = SystemClock.uptimeMillis()
+            dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, upTime, x, y)
+
+            if (fullscreenVideoView == null) {
+                val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+                val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+                val rx = x / w
+                val ry = y / h
+                webView.evaluateJavascript(
+                    "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable)){e.focus();return true;}return false;})();"
+                ) { result ->
+                    if (result == "true") {
+                        webView.requestFocus()
+                        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                        imm?.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT)
+                    }
                 }
             }
         }
+        pendingClickUp = upTask
+        handler.postDelayed(upTask, 45L)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1605,6 +1749,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        pendingClickUp?.let { handler.removeCallbacks(it) }
+        pendingClickUp = null
+        cursorView.scaleX = 1f
+        cursorView.scaleY = 1f
         stopMotionLoop(sendFinalHover = false)
         clearHover()
         savePageVisit(webView.url, webView.title)
@@ -1631,6 +1779,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        pendingClickUp?.let { handler.removeCallbacks(it) }
+        pendingClickUp = null
         stopMotionLoop(sendFinalHover = false)
         clearHover()
         handler.removeCallbacks(hideCursorRunnable)
