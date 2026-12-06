@@ -1093,4 +1093,805 @@ class MainActivity : Activity() {
             (function() {
                 var inputs = document.querySelectorAll('input[type="search"],input[type="text"],input:not([type])');
                 for (var i = 0; i < inputs.length; i++) {
-                    var r = inputs[i].getBoundingClient
+                    var r = inputs[i].getBoundingClientRect();
+                    if (r.width > 30 && r.height > 15) {
+                        inputs[i].focus();
+                        inputs[i].click();
+                        return true;
+                    }
+                }
+                return false;
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js) { found ->
+            if (found == "true") {
+                enableWebViewTypingFocus()
+            } else {
+                Toast.makeText(this, "Move pointer to the search icon to open search", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun formatRamStatus(): String {
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return ""
+        val info = ActivityManager.MemoryInfo()
+        am.getMemoryInfo(info)
+        val availMb = info.availMem / (1024L * 1024L)
+        val totalMb = info.totalMem / (1024L * 1024L)
+        return "RAM free: ${availMb}/${totalMb} MB"
+    }
+
+    // --- TV Control Hub & Submenus ---
+
+    private fun showTvMenu() {
+        if (isTypingMode) lockWebViewFocus()
+        stopMotionLoop(sendFinalHover = false)
+        clearHover()
+        val sleepLabel = if (sleepEndTimeMs > SystemClock.uptimeMillis()) {
+            val minsLeft = ((sleepEndTimeMs - SystemClock.uptimeMillis()) / 60000L) + 1L
+            "Sleep Timer (${minsLeft}m left)"
+        } else {
+            "Sleep Timer (Off)"
+        }
+        val items = arrayOf(
+            "Watch History",
+            "Favorites / Bookmarks",
+            "Video Controls (Zoom / Speed / Skip)",
+            "Display & Pointer (Dimmer / Speed)",
+            sleepLabel,
+            "Sites & Browser (Custom URL / AdBlock / UA)",
+            "Free RAM & Reload (${formatRamStatus()})",
+            "Go to Home"
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("TV Control Hub")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showHistoryDialog()
+                    1 -> showFavoritesDialog()
+                    2 -> showVideoControlsDialog()
+                    3 -> showDisplayDialog()
+                    4 -> showSleepTimerDialog()
+                    5 -> showSitesAndBrowserDialog()
+                    6 -> {
+                        webView.clearCache(false)
+                        flushCookiesAsync()
+                        Toast.makeText(this, "Memory trimmed (${formatRamStatus()})", Toast.LENGTH_SHORT).show()
+                        webView.reload()
+                    }
+                    7 -> {
+                        exitFullscreen()
+                        prefs.edit().putString("last_url", homeUrl).apply()
+                        loadTargetUrl(homeUrl)
+                    }
+                }
+            }
+            .show()
+    }
+
+    private fun showHistoryDialog() {
+        if (historyList.isEmpty()) {
+            Toast.makeText(this, "No watch history yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val titles = Array(historyList.size) { i -> historyList[i].first.ifEmpty { "Saved Page" } }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Watch History")
+            .setItems(titles) { _, index ->
+                val url = historyList.getOrNull(index)?.second.orEmpty()
+                if (url.isNotEmpty()) {
+                    exitFullscreen()
+                    loadTargetUrl(url)
+                }
+            }
+            .setNeutralButton("Clear All") { _, _ ->
+                historyList.clear()
+                lastSavedHistoryUrl = ""
+                lastSavedHistoryTitle = ""
+                prefs.edit().remove("watch_history").remove("last_url").apply()
+                Toast.makeText(this, "Watch history cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showFavoritesDialog() {
+        val labels = Array(favoritesList.size + 1) { i ->
+            if (i == 0) "+ Save Current Page to Favorites"
+            else favoritesList[i - 1].first.ifEmpty { "Favorite" }
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Favorites")
+            .setItems(labels) { _, index ->
+                if (index == 0) {
+                    addCurrentToFavorites()
+                } else {
+                    val u = favoritesList.getOrNull(index - 1)?.second.orEmpty()
+                    if (u.isNotEmpty()) {
+                        exitFullscreen()
+                        loadTargetUrl(u)
+                    }
+                }
+            }
+            .setNeutralButton("Clear All") { _, _ ->
+                favoritesList.clear()
+                prefs.edit().remove("favorites").apply()
+                Toast.makeText(this, "Favorites cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showVideoControlsDialog() {
+        val fitName = when (videoFitMode) {
+            1 -> "Fill Screen (Crop Bars)"
+            2 -> "Stretch"
+            else -> "Normal (Original)"
+        }
+        val items = arrayOf(
+            "Video Zoom: $fitName",
+            "Playback Speed: ${playbackSpeed}x",
+            "Skip Forward +30s",
+            "Rewind -30s",
+            "Play / Pause Video"
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Video Controls")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        videoFitMode = (videoFitMode + 1) % 3
+                        prefs.edit().putInt("video_fit", videoFitMode).apply()
+                        applyVideoPrefsNow()
+                        Toast.makeText(this, "Zoom updated", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> showSpeedPickerDialog()
+                    2 -> seekVideo(30)
+                    3 -> seekVideo(-30)
+                    4 -> togglePlayPause()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSpeedPickerDialog() {
+        val labels = arrayOf("0.75x", "1.0x (Normal)", "1.25x", "1.5x", "2.0x")
+        val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Playback Speed")
+            .setItems(labels) { _, i ->
+                playbackSpeed = speeds[i]
+                applyVideoPrefsNow()
+                Toast.makeText(this, "Speed set to ${playbackSpeed}x", Toast.LENGTH_SHORT).show()
+            }
+            .show()
+    }
+
+    private fun showDisplayDialog() {
+        val dimText = when (dimmerLevel) {
+            1 -> "20%"
+            2 -> "40%"
+            3 -> "60%"
+            else -> "Off"
+        }
+        val speedText = when (pointerSpeedMode) {
+            0 -> "Slow"
+            2 -> "Fast"
+            else -> "Normal"
+        }
+        val items = arrayOf(
+            "Night Dimmer: $dimText",
+            "Warm Eye Filter: ${if (warmFilter) "ON" else "OFF"}",
+            "Pointer Speed: $speedText"
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Display & Pointer")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> {
+                        dimmerLevel = (dimmerLevel + 1) % 4
+                        prefs.edit().putInt("dimmer_level", dimmerLevel).apply()
+                        applyDimmer()
+                        showDisplayDialog()
+                    }
+                    1 -> {
+                        warmFilter = !warmFilter
+                        prefs.edit().putBoolean("warm_filter", warmFilter).apply()
+                        applyDimmer()
+                        showDisplayDialog()
+                    }
+                    2 -> {
+                        pointerSpeedMode = (pointerSpeedMode + 1) % 3
+                        prefs.edit().putInt("pointer_speed", pointerSpeedMode).apply()
+                        showDisplayDialog()
+                    }
+                }
+            }
+            .setNegativeButton("Done", null)
+            .show()
+    }
+
+    private fun showSleepTimerDialog() {
+        val labels = arrayOf("Off", "15 minutes", "30 minutes", "60 minutes", "90 minutes")
+        val mins = intArrayOf(0, 15, 30, 60, 90)
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Sleep Timer")
+            .setItems(labels) { _, i ->
+                handler.removeCallbacks(sleepRunnable)
+                val m = mins[i]
+                if (m == 0) {
+                    sleepEndTimeMs = 0L
+                    Toast.makeText(this, "Sleep timer turned off", Toast.LENGTH_SHORT).show()
+                } else {
+                    val delay = m * 60_000L
+                    sleepEndTimeMs = SystemClock.uptimeMillis() + delay
+                    handler.postDelayed(sleepRunnable, delay)
+                    Toast.makeText(this, "App will sleep in $m min", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .show()
+    }
+
+    private fun showSitesAndBrowserDialog() {
+        val uaName = when (uaMode) {
+            1 -> "Android TV"
+            2 -> "Mobile"
+            else -> "Desktop Linux"
+        }
+        val items = arrayOf(
+            "Open / Add Custom Streaming Site",
+            "Saved Sites",
+            "Set Current Page as Home",
+            "Reset Home to PirateBot Default",
+            "Ad & Popup Blocker: ${if (adBlockEnabled) "ON" else "OFF"}",
+            "Browser Mode (User-Agent): $uaName"
+        )
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Sites & Browser")
+            .setItems(items) { _, which ->
+                when (which) {
+                    0 -> showAddCustomSiteDialog()
+                    1 -> showSavedSitesDialog()
+                    2 -> {
+                        val cur = webView.url
+                        if (isValidWebUrl(cur)) {
+                            homeUrl = cur!!
+                            prefs.edit().putString("home_url", homeUrl).apply()
+                            rebuildAllowedDomains()
+                            Toast.makeText(this, "Home updated", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    3 -> {
+                        homeUrl = defaultHomeUrl
+                        prefs.edit().putString("home_url", homeUrl).apply()
+                        rebuildAllowedDomains()
+                        loadTargetUrl(homeUrl)
+                        Toast.makeText(this, "Home reset to default", Toast.LENGTH_SHORT).show()
+                    }
+                    4 -> {
+                        adBlockEnabled = !adBlockEnabled
+                        prefs.edit().putBoolean("adblock", adBlockEnabled).apply()
+                        Toast.makeText(
+                            this,
+                            "Ad-Blocker ${if (adBlockEnabled) "ON" else "OFF"} - reloading",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        webView.reload()
+                    }
+                    5 -> {
+                        uaMode = (uaMode + 1) % 3
+                        prefs.edit().putInt("ua_mode", uaMode).apply()
+                        webView.settings.userAgentString = getUserAgent()
+                        Toast.makeText(this, "Switched mode - reloading", Toast.LENGTH_SHORT).show()
+                        webView.reload()
+                    }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showAddCustomSiteDialog() {
+        val input = EditText(this).apply {
+            hint = "example.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Enter Streaming Site URL")
+            .setView(input)
+            .setPositiveButton("Open & Save") { _, _ ->
+                val raw = input.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty()) {
+                    val fullUrl = normalizeUrl(raw)
+                    val host = Uri.parse(fullUrl).host ?: fullUrl
+                    customSitesList.removeAll { it.second == fullUrl }
+                    customSitesList.add(0, host to fullUrl)
+                    if (customSitesList.size > 15) {
+                        customSitesList.subList(15, customSitesList.size).clear()
+                    }
+                    rebuildAllowedDomains()
+                    savePairListAsync("custom_sites", "name", "url", ArrayList(customSitesList))
+                    exitFullscreen()
+                    loadTargetUrl(fullUrl)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSavedSitesDialog() {
+        val names = Array(customSitesList.size + 1) { i ->
+            if (i == 0) "PirateBot (Default)"
+            else customSitesList[i - 1].first.ifEmpty { "Saved Site" }
+        }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("Switch Site")
+            .setItems(names) { _, idx ->
+                val url = if (idx == 0) defaultHomeUrl
+                else customSitesList.getOrNull(idx - 1)?.second.orEmpty()
+                if (url.isNotEmpty()) {
+                    exitFullscreen()
+                    loadTargetUrl(url)
+                }
+            }
+            .setNeutralButton("Clear Custom") { _, _ ->
+                customSitesList.clear()
+                rebuildAllowedDomains()
+                prefs.edit().remove("custom_sites").apply()
+                Toast.makeText(this, "Custom sites cleared", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    // --- Hardware Pointer, Hover, Touch & Scroll Helpers ---
+
+    private fun positionCursor() {
+        cursorView.translationX = cursorX - cursorView.pad
+        cursorView.translationY = cursorY - cursorView.pad
+    }
+
+    private fun ensureMotionLoopRunning() {
+        if (!isLoopRunning) {
+            isLoopRunning = true
+            lastFrameNanos = 0L
+            choreographer.postFrameCallback(frameCallback)
+        }
+    }
+
+    private fun stopMotionLoop(sendFinalHover: Boolean = true) {
+        moveUp = false
+        moveDown = false
+        moveLeft = false
+        moveRight = false
+        holdTimeMs = 0f
+        edgeHoldMs = 0f
+        scrollAccY = 0f
+        smoothScrollRemaining = 0f
+        if (isLoopRunning) {
+            isLoopRunning = false
+            choreographer.removeFrameCallback(frameCallback)
+        }
+        lastFrameNanos = 0L
+        if (sendFinalHover && isCursorVisible) {
+            sendHoverMove(cursorX, cursorY)
+        }
+    }
+
+    private fun dispatchHover(action: Int, x: Float, y: Float) {
+        val targetView = fullscreenVideoView ?: webView
+        val now = SystemClock.uptimeMillis()
+        hoverCoords[0].x = x
+        hoverCoords[0].y = y
+        val event = MotionEvent.obtain(
+            now, now, action, 1, hoverProps, hoverCoords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0
+        )
+        try {
+            targetView.dispatchGenericMotionEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun dispatchTouch(
+        targetView: View,
+        action: Int,
+        downTime: Long,
+        eventTime: Long,
+        x: Float,
+        y: Float
+    ) {
+        touchCoords[0].x = x
+        touchCoords[0].y = y
+        touchCoords[0].pressure = if (action == MotionEvent.ACTION_UP) 0f else 1f
+        val event = MotionEvent.obtain(
+            downTime, eventTime, action, 1, touchProps, touchCoords,
+            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0
+        )
+        try {
+            targetView.dispatchTouchEvent(event)
+        } finally {
+            event.recycle()
+        }
+    }
+
+    private fun sendHoverMove(x: Float, y: Float) {
+        if (!isHoverActive) {
+            isHoverActive = true
+            dispatchHover(MotionEvent.ACTION_HOVER_ENTER, x, y)
+        }
+        dispatchHover(MotionEvent.ACTION_HOVER_MOVE, x, y)
+    }
+
+    private fun clearHover() {
+        if (!isHoverActive) return
+        isHoverActive = false
+        dispatchHover(MotionEvent.ACTION_HOVER_EXIT, cursorX, cursorY)
+    }
+
+    private fun showCursor() {
+        handler.removeCallbacks(hideCursorRunnable)
+        if (!isCursorVisible) {
+            isCursorVisible = true
+            cursorView.visibility = View.VISIBLE
+            if (fullscreenVideoView != null) sendHoverMove(cursorX, cursorY)
+        }
+        positionCursor()
+        handler.postDelayed(hideCursorRunnable, 5000L)
+    }
+
+    private fun hideVirtualCursorSilently() {
+        stopMotionLoop(sendFinalHover = false)
+        handler.removeCallbacks(hideCursorRunnable)
+        if (isCursorVisible) {
+            isCursorVisible = false
+            cursorView.visibility = View.GONE
+        }
+    }
+
+    private fun scrollPage(deltaY: Int) {
+        val prevY = webView.scrollY
+        webView.scrollBy(0, deltaY)
+        val now = SystemClock.uptimeMillis()
+        if (webView.scrollY == prevY && now - lastInnerScrollTime > 180L) {
+            lastInnerScrollTime = now
+            val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+            val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+            val rx = cursorX / w
+            val ry = cursorY / h
+            val jsDelta = deltaY * 3
+            runJs(
+                "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);while(e&&e!==document.body){if(e.scrollHeight>e.clientHeight){e.scrollTop+=$jsDelta;return;}e=e.parentElement;}window.scrollBy(0,$jsDelta);})();"
+            )
+        }
+    }
+
+    private fun togglePlayPause() {
+        runJs("(function(){var v=document.querySelector('video');if(v){v.paused?v.play():v.pause();}})();")
+    }
+
+    private fun seekVideo(seconds: Int) {
+        runJs("(function(){var v=document.querySelector('video');if(v){v.currentTime=Math.max(0,v.currentTime+$seconds);}})();")
+    }
+
+    private fun flushCookiesAsync() {
+        bgExecutor.execute {
+            try {
+                CookieManager.getInstance().flush()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ev.deviceId > 0 && (ev.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) {
+            hideVirtualCursorSilently()
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.deviceId > 0) {
+            hideVirtualCursorSilently()
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
+
+        if (keyCode == KeyEvent.KEYCODE_MENU ||
+            keyCode == KeyEvent.KEYCODE_INFO ||
+            keyCode == KeyEvent.KEYCODE_GUIDE ||
+            keyCode == KeyEvent.KEYCODE_SETTINGS ||
+            keyCode == KeyEvent.KEYCODE_BOOKMARK
+        ) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                showTvMenu()
+            }
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_SEARCH) {
+            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                focusSearchBar()
+            }
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_CHANNEL_UP || keyCode == KeyEvent.KEYCODE_PAGE_UP) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                smoothScrollRemaining = (smoothScrollRemaining - 320f).coerceAtLeast(-1200f)
+                ensureMotionLoopRunning()
+            }
+            return true
+        }
+        if (keyCode == KeyEvent.KEYCODE_CHANNEL_DOWN || keyCode == KeyEvent.KEYCODE_PAGE_DOWN) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                smoothScrollRemaining = (smoothScrollRemaining + 320f).coerceAtMost(1200f)
+                ensureMotionLoopRunning()
+            }
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_BACK) {
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                if (event.repeatCount == 1) {
+                    backLongPressHandled = true
+                    showTvMenu()
+                }
+                return true
+            } else if (event.action == KeyEvent.ACTION_UP) {
+                if (backLongPressHandled) {
+                    backLongPressHandled = false
+                    return true
+                }
+                if (isTypingMode) {
+                    lockWebViewFocus()
+                    return true
+                }
+                if (fullscreenVideoView != null) {
+                    exitFullscreen()
+                    return true
+                }
+                if (webView.canGoBack()) {
+                    webView.goBack()
+                    return true
+                }
+                if (!isHomeUrl(webView.url)) {
+                    prefs.edit().putString("last_url", homeUrl).apply()
+                    loadTargetUrl(homeUrl)
+                    Toast.makeText(this, "Returning to Home", Toast.LENGTH_SHORT).show()
+                    return true
+                }
+                val now = SystemClock.uptimeMillis()
+                if (now - lastBackExitPress < 2000L) {
+                    finish()
+                } else {
+                    lastBackExitPress = now
+                    Toast.makeText(this, "Press BACK again to exit", Toast.LENGTH_SHORT).show()
+                }
+                return true
+            }
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PLAY ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_PAUSE
+        ) {
+            if (event.action == KeyEvent.ACTION_UP) togglePlayPause()
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD
+        ) {
+            if (event.action == KeyEvent.ACTION_UP) seekVideo(10)
+            return true
+        }
+
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_REWIND ||
+            keyCode == KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD
+        ) {
+            if (event.action == KeyEvent.ACTION_UP) seekVideo(-10)
+            return true
+        }
+
+        when (keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_DPAD_DOWN,
+            KeyEvent.KEYCODE_DPAD_LEFT,
+            KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                if (event.action == KeyEvent.ACTION_DOWN) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = true
+                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = true
+                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = true
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = true
+                    }
+                    showCursor()
+                    ensureMotionLoopRunning()
+                } else if (event.action == KeyEvent.ACTION_UP) {
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_DPAD_UP -> moveUp = false
+                        KeyEvent.KEYCODE_DPAD_DOWN -> moveDown = false
+                        KeyEvent.KEYCODE_DPAD_LEFT -> moveLeft = false
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> moveRight = false
+                    }
+                    if (!moveUp && !moveDown && !moveLeft && !moveRight) {
+                        holdTimeMs = 0f
+                        edgeHoldMs = 0f
+                        scrollAccY = 0f
+                        if (isCursorVisible) sendHoverMove(cursorX, cursorY)
+                        handler.postDelayed(hideCursorRunnable, 5000L)
+                    }
+                }
+                return true
+            }
+
+            KeyEvent.KEYCODE_DPAD_CENTER,
+            KeyEvent.KEYCODE_ENTER,
+            KeyEvent.KEYCODE_NUMPAD_ENTER,
+            KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                if (isTypingMode && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+                    val handled = super.dispatchKeyEvent(event)
+                    if (event.action == KeyEvent.ACTION_UP) lockWebViewFocus()
+                    return handled
+                }
+                if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+                    showCursor()
+                    simulateTouchClick(cursorX, cursorY)
+                }
+                return true
+            }
+        }
+
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun simulateTouchClick(x: Float, y: Float) {
+        smoothScrollRemaining = 0f
+        scrollAccY = 0f
+        pendingClickUp?.let { handler.removeCallbacks(it) }
+
+        val targetView = fullscreenVideoView ?: webView
+        if (fullscreenVideoView == null) {
+            clearHover()
+        }
+
+        val downTime = SystemClock.uptimeMillis()
+        cursorView.scaleX = 0.82f
+        cursorView.scaleY = 0.82f
+
+        dispatchTouch(targetView, MotionEvent.ACTION_DOWN, downTime, downTime, x, y)
+
+        val upTask = Runnable {
+            pendingClickUp = null
+            cursorView.scaleX = 1f
+            cursorView.scaleY = 1f
+            val upTime = SystemClock.uptimeMillis()
+            dispatchTouch(targetView, MotionEvent.ACTION_UP, downTime, upTime, x, y)
+
+            if (fullscreenVideoView == null) {
+                val w = (rootLayout.width.takeIf { it > 0 } ?: 1280).toFloat()
+                val h = (rootLayout.height.takeIf { it > 0 } ?: 720).toFloat()
+                val rx = x / w
+                val ry = y / h
+                webView.evaluateJavascript(
+                    "(function(){var e=document.elementFromPoint(window.innerWidth*$rx,window.innerHeight*$ry);if(e&&(e.tagName==='INPUT'||e.tagName==='TEXTAREA'||e.isContentEditable)){e.focus();return true;}return false;})();"
+                ) { result ->
+                    if (result == "true") {
+                        enableWebViewTypingFocus()
+                    } else if (isTypingMode) {
+                        lockWebViewFocus()
+                    }
+                }
+            }
+        }
+        pendingClickUp = upTask
+        handler.postDelayed(upTask, 45L)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyImmersiveMode()
+            if (!isTypingMode) focusSink.requestFocus()
+        } else {
+            stopMotionLoop(sendFinalHover = false)
+            clearHover()
+        }
+    }
+
+    override fun onPause() {
+        pendingClickUp?.let { handler.removeCallbacks(it) }
+        pendingClickUp = null
+        cursorView.scaleX = 1f
+        cursorView.scaleY = 1f
+        stopMotionLoop(sendFinalHover = false)
+        clearHover()
+        savePageVisit(webView.url, webView.title)
+        flushCookiesAsync()
+        webView.onPause()
+        webView.pauseTimers()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        applyImmersiveMode()
+        if (!isTypingMode) focusSink.requestFocus()
+        webView.onResume()
+        webView.resumeTimers()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
+            level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            webView.clearCache(false)
+        }
+    }
+
+    override fun onDestroy() {
+        pendingClickUp?.let { handler.removeCallbacks(it) }
+        pendingClickUp = null
+        stopMotionLoop(sendFinalHover = false)
+        clearHover()
+        handler.removeCallbacks(hideCursorRunnable)
+        handler.removeCallbacks(sleepRunnable)
+        flushCookiesAsync()
+        bgExecutor.shutdown()
+        try {
+            webContainer.removeAllViews()
+            webView.stopLoading()
+            webView.clearHistory()
+            webView.clearCache(false)
+            webView.destroy()
+        } catch (_: Exception) {
+        }
+        super.onDestroy()
+    }
+
+    inner class CursorView(context: Activity) : View(context) {
+        private val scale = (context.resources.displayMetrics.density * 0.9f).coerceIn(1f, 1.8f)
+        val pad = 3f * scale
+        val viewW = (24f * scale).roundToInt()
+        val viewH = (34f * scale).roundToInt()
+
+        private val arrowPath = Path().apply {
+            moveTo(pad, pad)
+            lineTo(pad, pad + 24f * scale)
+            lineTo(pad + 6.5f * scale, pad + 18.5f * scale)
+            lineTo(pad + 12f * scale, pad + 28f * scale)
+            lineTo(pad + 15.5f * scale, pad + 26f * scale)
+            lineTo(pad + 10f * scale, pad + 16.5f * scale)
+            lineTo(pad + 18f * scale, pad + 16.5f * scale)
+            close()
+        }
+
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.WHITE
+            style = Paint.Style.FILL
+        }
+
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            style = Paint.Style.STROKE
+            strokeWidth = 2.2f * scale
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        override fun hasOverlappingRendering(): Boolean = false
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawPath(arrowPath, fillPaint)
+            canvas.drawPath(arrowPath, strokePaint)
+        }
+    }
+}
